@@ -1,7 +1,6 @@
 import os
 import re
 import requests
-
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -11,10 +10,10 @@ from zoneinfo import ZoneInfo
 # НАСТРОЙКИ
 # ============================================================
 
-SOURCE_URL = "https://standupclubulsk.ru/"
+STANDUP_URL = "https://standupclubulsk.ru/"
+QTICKETS_URL = "https://ulyanovsk.qtickets.events/"
 
 BACKEND_URL = "https://astonishing-pastelito-e6e568.netlify.app"
-
 SUPABASE_URL = "https://tgyqyrullvofkezmqrkj.supabase.co"
 
 
@@ -23,9 +22,7 @@ SUPABASE_URL = "https://tgyqyrullvofkezmqrkj.supabase.co"
 # ============================================================
 
 SUPABASE_ANON_KEY = os.environ["SUPABASE_ANON_KEY"]
-
 BACKEND_LOGIN = os.environ["BACKEND_LOGIN"]
-
 BACKEND_PASSWORD = os.environ["BACKEND_PASSWORD"]
 
 
@@ -34,7 +31,6 @@ BACKEND_PASSWORD = os.environ["BACKEND_PASSWORD"]
 # ============================================================
 
 GET_EVENTS_URL = f"{BACKEND_URL}/api/events"
-
 ADD_EVENT_URL = f"{BACKEND_URL}/api/events"
 
 
@@ -42,10 +38,23 @@ ADD_EVENT_URL = f"{BACKEND_URL}/api/events"
 # ВРЕМЕННАЯ ЗОНА
 # ============================================================
 
-# Время мероприятий на сайте Stand Up клуба —
-# время Ульяновска, UTC+4.
-
+# Ульяновск = UTC+4.
 EVENT_TIMEZONE = ZoneInfo("Europe/Ulyanovsk")
+
+RU_MONTHS = {
+    "января": 1, "январь": 1,
+    "февраля": 2, "февраль": 2,
+    "марта": 3, "март": 3,
+    "апреля": 4, "апрель": 4,
+    "мая": 5, "май": 5,
+    "июня": 6, "июнь": 6,
+    "июля": 7, "июль": 7,
+    "августа": 8, "август": 8,
+    "сентября": 9, "сентябрь": 9,
+    "октября": 10, "октябрь": 10,
+    "ноября": 11, "ноябрь": 11,
+    "декабря": 12, "декабрь": 12,
+}
 
 
 # ============================================================
@@ -53,58 +62,32 @@ EVENT_TIMEZONE = ZoneInfo("Europe/Ulyanovsk")
 # ============================================================
 
 def get_access_token():
-
     print("\nАвторизуемся в Supabase...")
-
     response = requests.post(
-
         f"{SUPABASE_URL}/auth/v1/token?grant_type=password",
-
         headers={
             "apikey": SUPABASE_ANON_KEY,
             "Content-Type": "application/json"
         },
-
         json={
             "email": BACKEND_LOGIN,
             "password": BACKEND_PASSWORD
         },
-
         timeout=20
     )
 
     if response.status_code != 200:
-
         print("\nОШИБКА АВТОРИЗАЦИИ")
-
-        print(
-            "HTTP:",
-            response.status_code
-        )
-
-        print(
-            "Ответ:",
-            response.text
-        )
-
+        print("HTTP:", response.status_code)
+        print("Ответ:", response.text)
         response.raise_for_status()
 
     data = response.json()
-
-    access_token = data.get(
-        "access_token"
-    )
-
+    access_token = data.get("access_token")
     if not access_token:
+        raise Exception("Supabase не вернул access_token")
 
-        raise Exception(
-            "Supabase не вернул access_token"
-        )
-
-    print(
-        "Авторизация успешна."
-    )
-
+    print("Авторизация успешна.")
     return access_token
 
 
@@ -112,16 +95,10 @@ def get_access_token():
 # ПОЛУЧЕНИЕ САЙТА
 # ============================================================
 
-def get_source_html():
-
-    print(
-        "\nПолучаем сайт Stand Up клуба..."
-    )
-
+def get_source_html(url, label="сайт"):
+    print(f"\nПолучаем {label}: {url}")
     response = requests.get(
-
-        SOURCE_URL,
-
+        url,
         headers={
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -130,1030 +107,591 @@ def get_source_html():
                 "Chrome/138.0 Safari/537.36"
             )
         },
-
         timeout=30
     )
-
     response.raise_for_status()
-
-    print(
-        "Сайт успешно получен."
-    )
-
+    print("Страница успешно получена.")
     return response.text
 
 
 # ============================================================
-# ОЧИСТКА ТЕКСТА
+# ОЧИСТКА ТЕКСТА И ЦЕНЫ
 # ============================================================
 
 def clean_text(text):
-
     if not text:
         return None
-
-    text = text.replace(
-        "\xa0",
-        " "
-    )
-
-    text = re.sub(
-        r"\s+",
-        " ",
-        text
-    )
-
+    text = text.replace("\xa0", " ")
+    text = re.sub(r"\s+", " ", text)
     return text.strip()
 
 
-# ============================================================
-# ЦЕНА
-# ============================================================
-
 def normalize_price(text):
-
     if not text:
         return None
-
     text = clean_text(text)
-
-    match = re.search(
-        r"(\d+(?:[.,]\d+)?)",
-        text
-    )
-
+    match = re.search(r"(\d+(?:[.,]\d+)?)", text)
     if not match:
         return None
-
-    value = match.group(1)
-
-    value = value.replace(
-        ",",
-        "."
-    )
-
+    value = match.group(1).replace(",", ".")
     try:
-
-        # В БД price имеет тип bigint.
-
-        return int(
-            float(value)
-        )
-
+        return int(float(value))
     except ValueError:
-
         return None
 
 
-# ============================================================
-# ПРЕОБРАЗОВАНИЕ ДАТЫ
-# ============================================================
-
-def convert_date(
-    date_text,
-    time_text
-):
-
-    """
-    Например:
-
-    20/09
-    19:30
-
-    превращается в:
-
-    2026-09-20T15:30:00+00:00
-
-    Потому что Ульяновск = UTC+4.
-    """
-
-    if not date_text or not time_text:
-
-        return None
-
-    date_text = clean_text(
-        date_text
-    )
-
-    time_text = clean_text(
-        time_text
-    )
-
-    # День и месяц.
-
-    match = re.search(
-        r"(\d{1,2})[./-](\d{1,2})",
-        date_text
-    )
-
-    if not match:
-
-        return None
-
-    day = int(
-        match.group(1)
-    )
-
-    month = int(
-        match.group(2)
-    )
-
-    # Часы и минуты.
-
-    time_match = re.search(
-        r"(\d{1,2}):(\d{2})",
-        time_text
-    )
-
-    if not time_match:
-
-        return None
-
-    hour = int(
-        time_match.group(1)
-    )
-
-    minute = int(
-        time_match.group(2)
-    )
-
-    year = datetime.now(
-        EVENT_TIMEZONE
-    ).year
-
-    try:
-
-        local_dt = datetime(
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            tzinfo=EVENT_TIMEZONE
-        )
-
-        utc_dt = local_dt.astimezone(
-            timezone.utc
-        )
-
-        return utc_dt.strftime(
-            "%Y-%m-%dT%H:%M:%S+00:00"
-        )
-
-    except ValueError:
-
-        return None
+def to_utc_iso(local_dt):
+    local_dt = local_dt.replace(tzinfo=EVENT_TIMEZONE)
+    utc_dt = local_dt.astimezone(timezone.utc)
+    return utc_dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
 
 
 # ============================================================
-# EXTERNAL ID
+# НОРМАЛИЗАЦИЯ КАРТИНОК
 # ============================================================
 
-def make_external_id(url):
-
-    if not url:
-
-        return None
-
-    match = re.search(
-        r"(ticketsteam-\d+@\d+)",
-        url
-    )
-
-    if match:
-
-        return match.group(1)
-
-    return None
-
-
-# ============================================================
-# ПОИСК ССЫЛКИ НА БИЛЕТ
-# ============================================================
-
-def find_ticket_url(block):
-
-    for link in block.find_all(
-        "a",
-        href=True
-    ):
-
-        href = link.get(
-            "href",
-            ""
-        ).strip()
-
-        if not href:
-
-            continue
-
-        if "ticketsteam-" in href:
-
-            return href
-
-        if "afisha.yandex.ru" in href:
-
-            return href
-
-    return None
-
-
-# ============================================================
-# ПОЛУЧЕНИЕ ТЕКСТОВ
-# ============================================================
-
-def get_block_texts(block):
-
-    texts = []
-
-    elements = block.select(
-        ".tn-elem"
-    )
-
-    # Если это не Tilda-блок.
-
-    if not elements:
-
-        text = clean_text(
-            block.get_text(
-                " ",
-                strip=True
-            )
-        )
-
-        return (
-            [text]
-            if text
-            else []
-        )
-
-    for element in elements:
-
-        text = clean_text(
-            element.get_text(
-                " ",
-                strip=True
-            )
-        )
-
-        if text:
-
-            texts.append(
-                text
-            )
-
-    return texts
-
-
-# ============================================================
-# ПОИСК ДАТЫ
-# ============================================================
-
-def find_date(texts):
-
-    for text in texts:
-
-        match = re.search(
-            r"\b\d{1,2}[./-]\d{1,2}\b",
-            text
-        )
-
-        if match:
-
-            return match.group(0)
-
-    return None
-
-
-# ============================================================
-# ПОИСК ВРЕМЕНИ
-# ============================================================
-
-def find_time(texts):
-
-    for text in texts:
-
-        match = re.search(
-            r"\b\d{1,2}:\d{2}\b",
-            text
-        )
-
-        if match:
-
-            return match.group(0)
-
-    return None
-
-
-# ============================================================
-# ПОИСК ЦЕНЫ
-# ============================================================
-
-def find_price(texts):
-
-    for text in texts:
-
-        lower = text.lower()
-
-        if (
-            "₽" in text
-            or "руб" in lower
-        ):
-
-            price = normalize_price(
-                text
-            )
-
-            if price is not None:
-
-                return price
-
-    return None
-
-
-# ============================================================
-# ПОИСК НАЗВАНИЯ
-# ============================================================
-
-def find_title(
-    texts,
-    date_text,
-    time_text
-):
-
-    candidates = []
-
-    for text in texts:
-
-        lower = text.lower()
-
-        # Дата.
-
-        if (
-            date_text
-            and date_text in text
-        ):
-
-            continue
-
-        # Время.
-
-        if (
-            time_text
-            and time_text in text
-        ):
-
-            continue
-
-        # Цена.
-
-        if "₽" in text:
-
-            continue
-
-        if "руб" in lower:
-
-            continue
-
-        # Служебные надписи.
-
-        if "купить билет" in lower:
-
-            continue
-
-        if "билет" in lower:
-
-            continue
-
-        if len(text) < 2:
-
-            continue
-
-        candidates.append(
-            text
-        )
-
-    if not candidates:
-
-        return None
-
-    return candidates[-1]
-
-
-# ============================================================
-# НОРМАЛИЗАЦИЯ URL ИЗОБРАЖЕНИЯ
-# ============================================================
-
-def normalize_image_url(
-    image_url
-):
-
+def normalize_image_url(image_url, base_url=STANDUP_URL):
     if not image_url:
-
         return None
-
     image_url = image_url.strip()
-
     if image_url.startswith("//"):
-
-        image_url = (
-            "https:"
-            + image_url
-        )
-
+        image_url = "https:" + image_url
     elif image_url.startswith("/"):
+        image_url = base_url.rstrip("/") + image_url
 
-        image_url = (
-            SOURCE_URL.rstrip("/")
-            + image_url
-        )
-
-    # Если Tilda отдаёт уменьшенную
-    # картинку, просим вариант 720px.
-
-    image_url = re.sub(
-        r"/-/resize/\d+x/",
-        "/-/resize/720x/",
-        image_url
-    )
-
+    image_url = re.sub(r"/-/resize/\d+x/", "/-/resize/720x/", image_url)
     return image_url
 
 
-# ============================================================
-# ПОИСК ИЗОБРАЖЕНИЯ
-# ============================================================
-
-def find_image_from_link(
-    link
-):
-
-    img = link.find(
-        "img"
-    )
-
-    if not img:
-
+def extract_image_from_container(container, base_url):
+    if not container:
         return None
 
-    # В первую очередь берём data-original,
-    # потому что там обычно нормальный
-    # оригинальный URL Tilda.
-
-    image_url = (
-
-        img.get("data-original")
-
-        or img.get("data-src")
-
-        or img.get("data-lazy-src")
-
-        or img.get("data-original-image")
-
-        or img.get("src")
-    )
-
-    return normalize_image_url(
-        image_url
-    )
-
-
-# ============================================================
-# ПОИСК МЕРОПРИЯТИЙ
-# ============================================================
-
-def find_event_blocks(soup):
-
-    groups = {}
-
-    for link in soup.find_all(
-        "a",
-        href=True
-    ):
-
-        href = link.get(
-            "href",
-            ""
-        ).strip()
-
-        # Нас интересуют ссылки
-        # на Ticketsteam или Яндекс Афишу.
-
-        if (
-            "ticketsteam-" not in href
-            and "afisha.yandex.ru" not in href
-        ):
-
-            continue
-
-        # Получаем уникальный external_id.
-
-        external_id = make_external_id(
-            href
+    img = container.find("img")
+    if img:
+        raw_src = (
+            img.get("data-original")
+            or img.get("data-src")
+            or img.get("data-lazy-src")
+            or img.get("data-original-image")
+            or img.get("src")
         )
+        norm = normalize_image_url(raw_src, base_url)
+        # Отсекаем логотип/иконки, если вдруг попались
+        if norm and "logo" not in norm.lower() and "favicon" not in norm.lower():
+            return norm
 
-        if not external_id:
+    # Если картинка задана через style="background-image: url(...)"
+    for el in [container, *container.find_all(style=True)]:
+        style = el.get("style", "")
+        m = re.search(r"background-image\s*:\s*url\(['\"]?([^'\")]+)['\"]?\)", style, re.I)
+        if m:
+            norm = normalize_image_url(m.group(1), base_url)
+            if norm and "logo" not in norm.lower():
+                return norm
 
+    return None
+
+
+# ============================================================
+# ПАРСЕР 1: STAND UP КЛУБ
+# ============================================================
+
+def convert_date_standup(date_text, time_text):
+    if not date_text or not time_text:
+        return None
+
+    date_text = clean_text(date_text)
+    time_text = clean_text(time_text)
+
+    match = re.search(r"(\d{1,2})[./-](\d{1,2})", date_text)
+    time_match = re.search(r"(\d{1,2}):(\d{2})", time_text)
+    if not match or not time_match:
+        return None
+
+    day = int(match.group(1))
+    month = int(match.group(2))
+    hour = int(time_match.group(1))
+    minute = int(time_match.group(2))
+    year = datetime.now(EVENT_TIMEZONE).year
+
+    try:
+        return to_utc_iso(datetime(year, month, day, hour, minute))
+    except ValueError:
+        return None
+
+
+def make_external_id_standup(url):
+    if not url:
+        return None
+    match = re.search(r"(ticketsteam-\d+@\d+)", url)
+    return match.group(1) if match else None
+
+
+def get_block_texts_standup(block):
+    elements = block.select(".tn-elem")
+    if not elements:
+        text = clean_text(block.get_text(" ", strip=True))
+        return [text] if text else []
+
+    texts = []
+    for element in elements:
+        text = clean_text(element.get_text(" ", strip=True))
+        if text:
+            texts.append(text)
+    return texts
+
+
+def find_date_standup(texts):
+    for text in texts:
+        match = re.search(r"\b\d{1,2}[./-]\d{1,2}\b", text)
+        if match:
+            return match.group(0)
+    return None
+
+
+def find_time_standup(texts):
+    for text in texts:
+        match = re.search(r"\b\d{1,2}:\d{2}\b", text)
+        if match:
+            return match.group(0)
+    return None
+
+
+def find_price_standup(texts):
+    for text in texts:
+        lower = text.lower()
+        if "₽" in text or "руб" in lower:
+            price = normalize_price(text)
+            if price is not None:
+                return price
+    return None
+
+
+def find_title_standup(texts, date_text, time_text):
+    candidates = []
+    for text in texts:
+        lower = text.lower()
+        if date_text and date_text in text:
+            continue
+        if time_text and time_text in text:
+            continue
+        if "₽" in text or "руб" in lower:
+            continue
+        if "купить билет" in lower or "билет" in lower:
+            continue
+        if len(text) < 2:
+            continue
+        candidates.append(text)
+    return candidates[-1] if candidates else None
+
+
+def find_event_blocks_standup(soup):
+    groups = {}
+    for link in soup.find_all("a", href=True):
+        href = link.get("href", "").strip()
+        if "ticketsteam-" not in href and "afisha.yandex.ru" not in href:
             continue
 
-        # Создаём группу.
+        external_id = make_external_id_standup(href)
+        if not external_id:
+            continue
 
         if external_id not in groups:
-
             groups[external_id] = {
-
-                "external_id":
-                    external_id,
-
-                "ticket_url":
-                    href,
-
-                "texts":
-                    [],
-
-                "links":
-                    [],
-
-                "image_url":
-                    None
+                "external_id": external_id,
+                "ticket_url": href,
+                "texts": [],
+                "links": [],
+                "image_url": None,
             }
 
-        # Текст ссылки.
-
-        value = clean_text(
-            link.get_text(
-                " ",
-                strip=True
-            )
-        )
-
+        value = clean_text(link.get_text(" ", strip=True))
         if value:
+            groups[external_id]["texts"].append(value)
 
-            groups[
-                external_id
-            ][
-                "texts"
-            ].append(
-                value
-            )
-
-        # Сохраняем ссылку.
-
-        groups[
-            external_id
-        ][
-            "links"
-        ].append(
-            link
-        )
-
-        # Ищем картинку непосредственно
-        # внутри ссылки мероприятия.
-
-        image_url = find_image_from_link(
-            link
-        )
-
+        groups[external_id]["links"].append(link)
+        image_url = extract_image_from_container(link, STANDUP_URL)
         if image_url:
+            groups[external_id]["image_url"] = image_url
 
-            groups[
-                external_id
-            ][
-                "image_url"
-            ] = image_url
-
-    print(
-        f"\nУникальных мероприятий: "
-        f"{len(groups)}"
-    )
-
-    # Вывод изображений в лог.
-
+    print(f"\n[StandUp] Уникальных мероприятий: {len(groups)}")
     for external_id, event in groups.items():
+        print(f"ИЗОБРАЖЕНИЕ: {external_id} | {event['image_url'] or 'НЕ НАЙДЕНО'}")
 
-        print(
-            f"ИЗОБРАЖЕНИЕ: "
-            f"{external_id} | "
-            f"{event['image_url'] or 'НЕ НАЙДЕНО'}"
-        )
-
-    return list(
-        groups.values()
-    )
+    return list(groups.values())
 
 
-# ============================================================
-# ПАРСИНГ ОДНОГО МЕРОПРИЯТИЯ
-# ============================================================
+def parse_event_standup(event_group):
+    texts = event_group.get("texts", [])
+    ticket_url = event_group.get("ticket_url")
+    external_id = event_group.get("external_id")
+    image_url = event_group.get("image_url")
 
-def parse_event(
-    event_group
-):
-
-    texts = event_group.get(
-        "texts",
-        []
-    )
-
-    ticket_url = event_group.get(
-        "ticket_url"
-    )
-
-    external_id = event_group.get(
-        "external_id"
-    )
-
-    image_url = event_group.get(
-        "image_url"
-    )
-
-    if (
-        not texts
-        or not external_id
-    ):
-
+    if not texts or not external_id:
         return None
 
-    # Дата.
+    date_text = find_date_standup(texts)
+    time_text = find_time_standup(texts)
+    price = find_price_standup(texts)
+    title = find_title_standup(texts, date_text, time_text)
+    start_date = convert_date_standup(date_text, time_text)
 
-    date_text = find_date(
-        texts
-    )
-
-    # Время.
-
-    time_text = find_time(
-        texts
-    )
-
-    # Цена.
-
-    price = find_price(
-        texts
-    )
-
-    # Название.
-
-    title = find_title(
-        texts,
-        date_text,
-        time_text
-    )
-
-    # Дата в формате Supabase.
-
-    start_date = convert_date(
-        date_text,
-        time_text
-    )
-
-    if (
-        not title
-        or not start_date
-    ):
-
+    if not title or not start_date or not image_url:
         return None
 
-    # ========================================================
-    # СОБЫТИЕ ПОД НОВУЮ ТАБЛИЦУ
-    # ========================================================
-
-    event = {
-
-        # ------------------------------
-        # Название
-        # ------------------------------
-
+    return {
         "title": title,
-
-        # ------------------------------
-        # Описание
-        # ------------------------------
-
-        "description":
-            "Мероприятие Stand Up клуба",
-
-        # ------------------------------
-        # Статус
-        # ------------------------------
-
-        "status":
-            "approved",
-
-        # ------------------------------
-        # Дата начала
-        # ------------------------------
-
-        "start_date":
-            start_date,
-
-        # ------------------------------
-        # Дата окончания
-        # ------------------------------
-        #
-        # Оставляем None.
-        #
-        # Твой Supabase trigger должен
-        # поставить start_date + 12 часов.
-
-        "end_date":
-            None,
-
-        # ------------------------------
-        # Цена
-        # ------------------------------
-
-        "price":
-            price,
-
-        # ------------------------------
-        # Картинка
-        # ------------------------------
-
-        "image_url":
-            image_url,
-
-        # ------------------------------
-        # Источник
-        # ------------------------------
-
-        "source_url":
-            "https://t.me/ul_standup",
-
-        "source":
-            "standupclub",
-
-        # ------------------------------
-        # Организатор
-        # ------------------------------
-
-        "broadcaster":
-            "Stand Up клуб. Ульяновск.",
-
-        "broadcaster_url":
-            ticket_url,
-
-        # ------------------------------
-        # Возраст
-        # ------------------------------
-
-        "age":
-            18,
-
-        # ------------------------------
-        # Тип мероприятия
-        # ------------------------------
-
-        "type":
-            "стендап",
-
-        # ------------------------------
-        # Адрес
-        # ------------------------------
-
-        "address":
-            "Ульяновск",
-
-        # ------------------------------
-        # Уникальный ID
-        # ------------------------------
-
-        "external_id":
-            external_id,
-        
-        "warning":
-            "Проверьте источник! Мероприятие может быть отменено",
-        
-        "source2":
-            "standupclubulsk",
-        
-        "source2_url":
-            "https://standupclubulsk.ru/"
-        
+        "description": "Мероприятие Stand Up клуба",
+        "status": "approved",
+        "start_date": start_date,
+        "end_date": None,
+        "price": price,
+        "image_url": image_url,
+        "source_url": "https://t.me/ul_standup",
+        "source": "standupclub",
+        "broadcaster": "Stand Up клуб. Ульяновск.",
+        "broadcaster_url": ticket_url,
+        "age": 18,
+        "type": "стендап",
+        "address": "Ульяновск",
+        "external_id": external_id,
+        "warning": "Проверьте источник! Мероприятие может быть отменено",
+        "source2": "standupclubulsk",
+        "source2_url": STANDUP_URL,
     }
 
-    return event
 
-
-# ============================================================
-# ПАРСИНГ ВСЕХ МЕРОПРИЯТИЙ
-# ============================================================
-
-def parse_events(html):
-
-    soup = BeautifulSoup(
-        html,
-        "html.parser"
-    )
-
-    blocks = find_event_blocks(
-        soup
-    )
-
-    print(
-        f"\nБлоков мероприятий найдено: "
-        f"{len(blocks)}"
-    )
+def parse_events_standup(html):
+    soup = BeautifulSoup(html, "html.parser")
+    blocks = find_event_blocks_standup(soup)
+    print(f"\n[StandUp] Блоков мероприятий найдено: {len(blocks)}")
 
     events = []
-
-    for block in blocks:
-
-        try:
-
-            event = parse_event(
-                block
-            )
-
-            if not event:
-
-                print(
-                    "Пропущено мероприятие: "
-                    "не удалось определить "
-                    "дату/время/название."
-                )
-
-                continue
-
-            events.append(
-                event
-            )
-
-        except Exception as error:
-
-            print(
-                f"Ошибка обработки: "
-                f"{error}"
-            )
-
-    # ========================================================
-    # ФИНАЛЬНАЯ ДЕДУПЛИКАЦИЯ
-    # ========================================================
-
-    unique_events = []
-
     seen_ids = set()
+    for block in blocks:
+        try:
+            event = parse_event_standup(block)
+            if not event:
+                print("Пропущено мероприятие StandUp: не удалось определить название/дату/картинку.")
+                continue
+            ext_id = event["external_id"]
+            if ext_id not in seen_ids:
+                seen_ids.add(ext_id)
+                events.append(event)
+        except Exception as error:
+            print(f"Ошибка обработки StandUp: {error}")
 
-    for event in events:
-
-        external_id = event.get(
-            "external_id"
-        )
-
-        if not external_id:
-
-            continue
-
-        if external_id in seen_ids:
-
-            continue
-
-        seen_ids.add(
-            external_id
-        )
-
-        unique_events.append(
-            event
-        )
-
-    return unique_events
+    return events
 
 
 # ============================================================
-# ПОЛУЧЕНИЕ СУЩЕСТВУЮЩИХ МЕРОПРИЯТИЙ
+# ПАРСЕР 2: QTICKETS УЛЬЯНОВСК
 # ============================================================
 
-def get_existing_events(
-    access_token
-):
+def make_external_id_qtickets(url, title=""):
+    if url:
+        # Ищем ID события в URL (например /event/12345 или /12345)
+        m = re.search(r"/(?:event|events)/(\d+)", url)
+        if m:
+            return f"qtickets-{m.group(1)}"
+        m2 = re.search(r"[?&]id=(\d+)", url)
+        if m2:
+            return f"qtickets-{m2.group(1)}"
+        slug_match = re.search(r"qtickets\.(?:events|ru)/([^/?#]+)", url)
+        if slug_match and slug_match.group(1):
+            return f"qtickets-{slug_match.group(1)[:60]}"
 
-    print(
-        "\nПолучаем мероприятия из backend..."
+    if title:
+        slug = re.sub(r"[^a-zа-яё0-9]+", "-", title.lower()).strip("-")
+        return f"qtickets-{slug[:60]}"
+    return None
+
+
+def parse_qtickets_datetime(text):
+    """
+    Пробует извлечь дату и время из текста карточки/атрибутов.
+    Если время не указано, по умолчанию ставит 19:00 по Ульяновску.
+    """
+    if not text:
+        return None
+    text = clean_text(text)
+
+    # 1. Формат YYYY-MM-DD HH:MM
+    m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2}))?", text)
+    if m_iso:
+        y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+        h = int(m_iso.group(4)) if m_iso.group(4) else 19
+        mi = int(m_iso.group(5)) if m_iso.group(5) else 0
+        try:
+            return to_utc_iso(datetime(y, mo, d, h, mi))
+        except ValueError:
+            pass
+
+    # 2. Формат DD.MM.YYYY или DD.MM [HH:MM]
+    m_num = re.search(r"\b(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?\b", text)
+    if m_num:
+        d, mo = int(m_num.group(1)), int(m_num.group(2))
+        now_local = datetime.now(EVENT_TIMEZONE)
+        if m_num.group(3):
+            y = int(m_num.group(3))
+            if y < 100:
+                y += 2000
+        else:
+            # Если месяц меньше текущего (например январь в декабре), берём следующий год
+            y = now_local.year + 1 if mo < now_local.month else now_local.year
+
+        m_t = re.search(r"\b(\d{1,2}):(\d{2})\b", text)
+        h = int(m_t.group(1)) if m_t else 19
+        mi = int(m_t.group(2)) if m_t else 0
+        try:
+            return to_utc_iso(datetime(y, mo, d, h, mi))
+        except ValueError:
+            pass
+
+    # 3. Формат «12 декабря [2026] [19:00]»
+    m_ru = re.search(
+        r"\b(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?\b",
+        text.lower()
     )
+    if m_ru and m_ru.group(2) in RU_MONTHS:
+        d = int(m_ru.group(1))
+        mo = RU_MONTHS[m_ru.group(2)]
+        now_local = datetime.now(EVENT_TIMEZONE)
+        y = int(m_ru.group(3)) if m_ru.group(3) else (
+            now_local.year + 1 if mo < now_local.month else now_local.year
+        )
+        m_t = re.search(r"\b(\d{1,2}):(\d{2})\b", text)
+        h = int(m_t.group(1)) if m_t else 19
+        mi = int(m_t.group(2)) if m_t else 0
+        try:
+            return to_utc_iso(datetime(y, mo, d, h, mi))
+        except ValueError:
+            pass
 
+    return None
+
+
+def find_event_candidates_qtickets(soup):
+    """
+    Ищет карточки или ссылки на мероприятия на странице города Qtickets,
+    отсекая ссылки на другие города (например moscow.qtickets.events) и служебные ссылки.
+    """
+    candidates = []
+    seen_keys = set()
+
+    # Сначала пробуем типовые контейнеры карточек
+    card_selectors = [
+        "[class*='event']",
+        "[class*='card']",
+        "[class*='afisha']",
+        ".item",
+        "article",
+    ]
+    cards = []
+    for sel in card_selectors:
+        for el in soup.select(sel):
+            # Пропускаем фильтры и календарь
+            classes = " ".join(el.get("class", [])).lower()
+            if any(bad in classes for bad in ["filter", "calendar", "city", "search", "header", "footer", "modal"]):
+                continue
+            link = el.find("a", href=True)
+            if not link:
+                continue
+            href = link["href"].strip()
+            if not href or href.startswith("#") or href.startswith("javascript:"):
+                continue
+            # Исключаем ссылки на поддомены других городов
+            if re.search(r"https?://(?!ulyanovsk\.)[^/]+\.qtickets\.events", href):
+                continue
+            if "qtickets" in href or href.startswith("/"):
+                key = (href, clean_text(el.get_text(" ", strip=True)) or "")[:120]
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    cards.append((el, href))
+
+    if cards:
+        return cards
+
+    # Фолбэк: просто ссылки на события внутри #content
+    content = soup.select_one("#content") or soup
+    for link in content.find_all("a", href=True):
+        href = link["href"].strip()
+        if not href or href.startswith("#") or href.startswith("javascript:"):
+            continue
+        if re.search(r"https?://(?!ulyanovsk\.)[^/]+\.qtickets\.events", href):
+            continue
+        if href.rstrip("/") == "https://ulyanovsk.qtickets.events" or href == "/":
+            continue
+        parent = link.parent
+        container = parent.parent if (parent and parent.parent) else (parent or link)
+        key = (href, clean_text(container.get_text(" ", strip=True)) or "")[:120]
+        if key not in seen_keys:
+            seen_keys.add(key)
+            candidates.append((container, href))
+
+    return candidates
+
+
+def parse_event_qtickets(container, raw_href):
+    ticket_url = raw_href
+    if ticket_url.startswith("/"):
+        ticket_url = QTICKETS_URL.rstrip("/") + ticket_url
+
+    # Картинка — обязательно ищем в карточке или её родителе
+    image_url = extract_image_from_container(container, QTICKETS_URL)
+    if not image_url and container.parent:
+        image_url = extract_image_from_container(container.parent, QTICKETS_URL)
+
+    # Тексты внутри карточки
+    texts = []
+    for el in container.find_all(["h1", "h2", "h3", "h4", "p", "span", "div", "a"]):
+        # Берём только листовые или короткие текстовые элементы
+        if el.find(["h1", "h2", "h3", "h4", "div", "ul"]):
+            continue
+        t = clean_text(el.get_text(" ", strip=True))
+        if t and len(t) >= 2 and t not in texts:
+            texts.append(t)
+
+    full_text = clean_text(container.get_text(" ", strip=True)) or ""
+
+    # Дата начала — проверяем data-атрибуты и текст
+    date_attr = (
+        container.get("data-date-from")
+        or container.get("data-date")
+        or container.get("data-start")
+    )
+    start_date = parse_qtickets_datetime(date_attr) or parse_qtickets_datetime(full_text)
+
+    # Цена
+    price = None
+    for t in reversed(texts):
+        if "₽" in t or "руб" in t.lower() or "от " in t.lower():
+            price = normalize_price(t)
+            if price is not None:
+                break
+
+    # Название
+    title = None
+    heading = container.find(["h2", "h3", "h4"])
+    if heading:
+        h_text = clean_text(heading.get_text(" ", strip=True))
+        if h_text and len(h_text) >= 2:
+            title = h_text
+
+    if not title:
+        for t in texts:
+            low = t.lower()
+            if "₽" in t or "руб" in low or "купить" in low or "билет" in low:
+                continue
+            if re.fullmatch(r"\d{1,2}[./-]\d{1,2}(?:[./-]\d{2,4})?", t):
+                continue
+            if re.fullmatch(r"\d{1,2}:\d{2}", t):
+                continue
+            if len(t) >= 3:
+                title = t
+                break
+
+    external_id = make_external_id_qtickets(ticket_url, title or "")
+
+    # Строго проверяем три самых важных поля: название, начало, картинка
+    if not external_id or not title or not start_date or not image_url:
+        return None
+
+    return {
+        "title": title,
+        "description": "Мероприятие с Qtickets Ульяновск",
+        "status": "approved",
+        "start_date": start_date,
+        "end_date": None,
+        "price": price,
+        "image_url": image_url,
+        "source_url": QTICKETS_URL,
+        "source": "qtickets",
+        "broadcaster": "Qtickets Афиша",
+        "broadcaster_url": ticket_url,
+        "age": None,
+        "type": None,
+        "address": "Ульяновск",
+        "external_id": external_id,
+        "warning": "Проверьте источник! Мероприятие может быть отменено",
+        "source2": "qtickets_ulyanovsk",
+        "source2_url": QTICKETS_URL,
+    }
+
+
+def parse_events_qtickets(html):
+    soup = BeautifulSoup(html, "html.parser")
+    candidates = find_event_candidates_qtickets(soup)
+    print(f"\n[Qtickets] Кандидатов найдено: {len(candidates)}")
+
+    events = []
+    seen_ids = set()
+    for container, href in candidates:
+        try:
+            event = parse_event_qtickets(container, href)
+            if not event:
+                continue
+            ext_id = event["external_id"]
+            if ext_id not in seen_ids:
+                seen_ids.add(ext_id)
+                events.append(event)
+        except Exception as error:
+            print(f"Ошибка обработки Qtickets: {error}")
+
+    return events
+
+
+# ============================================================
+# ПОЛУЧЕНИЕ СУЩЕСТВУЮЩИХ МЕРОПРИЯТИЙ И ДОБАВЛЕНИЕ
+# ============================================================
+
+def get_existing_events(access_token):
+    print("\nПолучаем мероприятия из backend...")
     response = requests.get(
-
         GET_EVENTS_URL,
-
-        headers={
-            "Authorization":
-                f"Bearer {access_token}"
-        },
-
+        headers={"Authorization": f"Bearer {access_token}"},
         timeout=20
     )
 
     if response.status_code == 401:
-
-        print(
-            "\nBACKEND ВЕРНУЛ 401."
-        )
-
-        print(
-            "Проверь BACKEND_LOGIN, "
-            "BACKEND_PASSWORD "
-            "и Supabase token."
-        )
-
-        print(
-            response.text
-        )
+        print("\nBACKEND ВЕРНУЛ 401.")
+        print("Проверь BACKEND_LOGIN, BACKEND_PASSWORD и Supabase token.")
+        print(response.text)
 
     response.raise_for_status()
-
     data = response.json()
+    if not isinstance(data, list):
+        raise Exception("Backend вернул неожиданный формат:\n" + str(data))
 
-    if not isinstance(
-        data,
-        list
-    ):
-
-        raise Exception(
-            "Backend вернул неожиданный формат:\n"
-            + str(data)
-        )
-
-    print(
-        f"В backend найдено: "
-        f"{len(data)}"
-    )
-
+    print(f"В backend найдено: {len(data)}")
     return data
 
 
-# ============================================================
-# ПОЛУЧЕНИЕ EXISTING EXTERNAL_ID
-# ============================================================
-
-def get_existing_external_ids(
-    existing_events
-):
-
+def get_existing_external_ids(existing_events):
     external_ids = set()
-
     for event in existing_events:
-
-        external_id = event.get(
-            "external_id"
-        )
-
-        if not external_id:
-
-            continue
-
-        external_ids.add(
-            str(external_id)
-        )
-
+        external_id = event.get("external_id")
+        if external_id:
+            external_ids.add(str(external_id))
     return external_ids
 
 
-# ============================================================
-# ДОБАВЛЕНИЕ МЕРОПРИЯТИЯ
-# ============================================================
-
-def add_event(
-    event,
-    access_token
-):
-
+def add_event(event, access_token):
     response = requests.post(
-
         ADD_EVENT_URL,
-
         headers={
-
-            "Authorization":
-                f"Bearer {access_token}",
-
-            "Content-Type":
-                "application/json"
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json"
         },
-
         json=event,
-
         timeout=20
     )
 
-    if response.status_code not in (
-        200,
-        201
-    ):
-
-        print(
-            "\nОШИБКА ДОБАВЛЕНИЯ"
-        )
-
-        print(
-            "HTTP:",
-            response.status_code
-        )
-
-        print(
-            "Ответ:",
-            response.text
-        )
-
+    if response.status_code not in (200, 201):
+        print("\nОШИБКА ДОБАВЛЕНИЯ")
+        print("HTTP:", response.status_code)
+        print("Ответ:", response.text)
         response.raise_for_status()
 
     return response.json()
@@ -1164,235 +702,87 @@ def add_event(
 # ============================================================
 
 def main():
+    print("=" * 60)
+    print("ПАРСЕР МЕРОПРИЯТИЙ (STAND UP КЛУБ + QTICKETS)")
+    print("=" * 60)
 
-    print(
-        "=" * 60
-    )
+    all_events = []
+    seen_batch_ids = set()
 
-    print(
-        "ПАРСЕР STAND UP КЛУБА"
-    )
+    # 1. Stand Up клуб
+    try:
+        standup_html = get_source_html(STANDUP_URL, "сайт Stand Up клуба")
+        standup_events = parse_events_standup(standup_html)
+        for ev in standup_events:
+            if ev["external_id"] not in seen_batch_ids:
+                seen_batch_ids.add(ev["external_id"])
+                all_events.append(ev)
+    except Exception as error:
+        print(f"\nОшибка получения/парсинга Stand Up клуба: {error}")
 
-    print(
-        "=" * 60
-    )
+    # 2. Qtickets Ульяновск
+    try:
+        qtickets_html = get_source_html(QTICKETS_URL, "сайт Qtickets Ульяновск")
+        qtickets_events = parse_events_qtickets(qtickets_html)
+        for ev in qtickets_events:
+            if ev["external_id"] not in seen_batch_ids:
+                seen_batch_ids.add(ev["external_id"])
+                all_events.append(ev)
+    except Exception as error:
+        print(f"\nОшибка получения/парсинга Qtickets: {error}")
 
-    # ========================================================
-    # 1. Получение сайта
-    # ========================================================
-
-    html = get_source_html()
-
-    # ========================================================
-    # 2. Парсинг
-    # ========================================================
-
-    events = parse_events(
-        html
-    )
-
-    print(
-        f"\nВсего распознано мероприятий: "
-        f"{len(events)}"
-    )
-
-    # ========================================================
-    # 3. Вывод распознанных
-    # ========================================================
-
-    print(
-        "\nРАСПОЗНАННЫЕ МЕРОПРИЯТИЯ:"
-    )
-
-    for event in events:
-
+    print(f"\nВсего распознано валидных мероприятий: {len(all_events)}")
+    for event in all_events:
         print(
-
-            f"- "
+            f"- [{event.get('source')}] "
             f"{event.get('start_date')} | "
             f"{event.get('title')} | "
-            f"{event.get('price')} ₽ | "
-            f"age={event.get('age')} | "
-            f"type={event.get('type')} | "
+            f"price={event.get('price')} | "
+            f"img={event.get('image_url')} | "
             f"external_id={event.get('external_id')}"
         )
 
-    # ========================================================
-    # 4. Авторизация
-    # ========================================================
-
+    # 3. Авторизация и сверка с уже существующими в БД
     access_token = get_access_token()
-
-    # ========================================================
-    # 5. Существующие мероприятия
-    # ========================================================
-
-    existing_events = get_existing_events(
-        access_token
-    )
-
-    # ========================================================
-    # 6. Существующие external_id
-    # ========================================================
-
-    existing_external_ids = (
-        get_existing_external_ids(
-            existing_events
-        )
-    )
-
-    print(
-        f"\nУже известных external_id: "
-        f"{len(existing_external_ids)}"
-    )
-
-    # ========================================================
-    # 7. Определяем новые мероприятия
-    # ========================================================
+    existing_events = get_existing_events(access_token)
+    existing_external_ids = get_existing_external_ids(existing_events)
+    print(f"\nУже известных external_id: {len(existing_external_ids)}")
 
     new_events = []
-
-    for event in events:
-
-        external_id = str(
-            event.get(
-                "external_id"
-            )
-        )
-
+    for event in all_events:
+        external_id = str(event.get("external_id"))
         if external_id in existing_external_ids:
-
-            print(
-
-                f"УЖЕ СУЩЕСТВУЕТ: "
-                f"{event['title']} | "
-                f"{external_id}"
-            )
-
+            print(f"УЖЕ СУЩЕСТВУЕТ: {event['title']} | {external_id}")
         else:
-
             print(
-
-                f"НОВОЕ: "
-                f"{event['title']} | "
+                f"НОВОЕ: {event['title']} | "
                 f"{event['start_date']} | "
-                f"age={event['age']} | "
                 f"external_id={external_id}"
             )
+            new_events.append(event)
 
-            new_events.append(
-                event
-            )
-
-    # ========================================================
-    # 8. Добавление
-    # ========================================================
-
-    print(
-        f"\nНовых мероприятий: "
-        f"{len(new_events)}"
-    )
-
+    # 4. Добавление только новых мероприятий
+    print(f"\nНовых мероприятий к добавлению: {len(new_events)}")
     if not new_events:
-
-        print(
-            "\nНовых мероприятий нет."
-        )
-
+        print("\nНовых мероприятий нет.")
         return
 
-    print(
-        "\nДобавляем новые мероприятия..."
-    )
-
     added = 0
-
     for event in new_events:
-
         try:
-
-            result = add_event(
-                event,
-                access_token
-            )
-
+            result = add_event(event, access_token)
             added += 1
-
-            print(
-                f"\n✓ Добавлено: "
-                f"{event['title']}"
-            )
-
-            print(
-                f"  external_id: "
-                f"{event['external_id']}"
-            )
-
-            print(
-                f"  start_date: "
-                f"{event['start_date']}"
-            )
-
-            print(
-                f"  end_date: "
-                f"{event['end_date']}"
-            )
-
-            print(
-                f"  price: "
-                f"{event['price']}"
-            )
-
-            print(
-                f"  age: "
-                f"{event['age']}"
-            )
-
-            print(
-                f"  type: "
-                f"{event['type']}"
-            )
-
-            if (
-                isinstance(result, dict)
-                and "id" in result
-            ):
-
-                print(
-                    f"  ID backend: "
-                    f"{result['id']}"
-                )
-
+            existing_external_ids.add(str(event["external_id"]))
+            print(f"\n✓ Добавлено: {event['title']} ({event['external_id']})")
+            if isinstance(result, dict) and "id" in result:
+                print(f"  ID backend: {result['id']}")
         except Exception as error:
+            print(f"\n✗ Ошибка добавления {event['title']}: {error}")
 
-            print(
+    print("\n" + "=" * 60)
+    print(f"ГОТОВО. Добавлено: {added}")
+    print("=" * 60)
 
-                f"\n✗ Ошибка добавления "
-                f"{event['title']}: "
-                f"{error}"
-            )
-
-    # ========================================================
-    # 9. Готово
-    # ========================================================
-
-    print(
-        "\n" + "=" * 60
-    )
-
-    print(
-        f"ГОТОВО. Добавлено: {added}"
-    )
-
-    print(
-        "=" * 60
-    )
-
-
-# ============================================================
-# ЗАПУСК
-# ============================================================
 
 if __name__ == "__main__":
-
     main()
