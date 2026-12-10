@@ -611,7 +611,7 @@ def parse_event_qtickets(container, raw_href):
         "broadcaster": "Qtickets Афиша",
         "broadcaster_url": ticket_url,
         "age": None,
-        "type": None,
+        "type": "Мероприятие",
         "address": "Ульяновск",
         "external_id": external_id,
         "warning": "Проверьте источник! Мероприятие может быть отменено",
