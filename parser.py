@@ -16,6 +16,9 @@ STANDUP_URL = "https://standupclubulsk.ru/"
 QTICKETS_URL = "https://ulyanovsk.qtickets.events/"
 CULTURE_URL = "https://www.culture.ru/afisha/ulyanovskaya-oblast"
 
+# Локальный HAR-резерв на случай блокировки / сброса соединения с Культурой.РФ
+HAR_FALLBACK_PATH = "www.culture.ru_Archive [26-12-15 21-45-19].har"
+
 # Сколько страниц Культуры.РФ забирать за один прогон (на странице по 20 событий)
 CULTURE_MAX_PAGES = 5
 
@@ -143,13 +146,28 @@ def get_source_html(url, label="сайт"):
                 "(KHTML, like Gecko) "
                 "Chrome/138.0 Safari/537.36"
             ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
+            "Connection": "keep-alive",
         },
         timeout=30
     )
     response.raise_for_status()
     print("Страница успешно получена.")
     return response.text
+
+
+def get_source_html_with_retry(url, label="сайт", retries=3):
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            return get_source_html(url, label)
+        except Exception as err:
+            last_err = err
+            print(f"[Retry {attempt}/{retries}] Ошибка {label}: {err}")
+            if attempt < retries:
+                time.sleep(1.5 * attempt)
+    raise last_err
 
 
 # ============================================================
@@ -666,35 +684,29 @@ def parse_events_culture_page(html):
             if not event_id or not title:
                 continue
 
-            # Дата начала и окончания
             card_schedule = item.get("cardSchedule") or {}
             start_date = normalize_iso_string(card_schedule.get("primaryDate"))
             end_date = normalize_iso_string(item.get("seanceEndDate"))
             if not start_date:
                 continue
 
-            # Картинка CDN
             thumb = item.get("thumbnailFile") or {}
             public_id = thumb.get("publicId")
             image_url = f"https://cdn.culture.ru/images/{public_id}" if public_id else None
             if not image_url:
                 continue
 
-            # Цена
             price_obj = item.get("price") or {}
             price = normalize_price(price_obj.get("min"))
 
-            # Площадка и адрес
             place = item.get("selectedLocalePlace") or item.get("nearestSeancePlace") or {}
             place_title = clean_text(place.get("title") or item.get("topPlaceTitle"))
             address = clean_text(place.get("address")) or "Ульяновск"
 
-            # Жанры и теги -> категория бекенда
             genres = [g.get("title") for g in (item.get("genres") or []) if g.get("title")]
             tags = [t.get("title") for t in (item.get("tags") or []) if t.get("title")]
             category = detect_category(title=title, raw_genres=genres + tags, default="Мероприятие")
 
-            # Возрастное ограничение
             age = item.get("ageRestriction")
             if age is not None:
                 try:
@@ -738,15 +750,45 @@ def parse_events_culture_page(html):
     return parsed, total_pages
 
 
+def load_culture_from_har(har_path=HAR_FALLBACK_PATH):
+    if not os.path.exists(har_path):
+        return []
+    with open(har_path, "r", encoding="utf-8") as f:
+        har = json.load(f)
+
+    events = []
+    seen_ids = set()
+    for entry in har.get("log", {}).get("entries", []):
+        url = entry.get("request", {}).get("url", "")
+        mime = entry.get("response", {}).get("content", {}).get("mimeType", "")
+        body = entry.get("response", {}).get("content", {}).get("text", "")
+        if "culture.ru/afisha" in url and "html" in mime and body:
+            parsed, _ = parse_events_culture_page(body)
+            for ev in parsed:
+                if ev["external_id"] not in seen_ids:
+                    seen_ids.add(ev["external_id"])
+                    events.append(ev)
+    return events
+
+
 def fetch_events_culture(max_pages=CULTURE_MAX_PAGES):
     all_culture = []
     seen_ids = set()
 
     for page in range(1, max_pages + 1):
         url = CULTURE_URL if page == 1 else f"{CULTURE_URL}?page={page}"
-        html = get_source_html(url, f"Культура.РФ (стр. {page})")
-        page_events, total_pages = parse_events_culture_page(html)
+        try:
+            html = get_source_html_with_retry(url, f"Культура.РФ (стр. {page})", retries=2)
+        except Exception as err:
+            print(f"[Culture.ru] Не удалось загрузить стр. {page}: {err}")
+            if page == 1:
+                fallback = load_culture_from_har()
+                if fallback:
+                    print(f"[Culture.ru] Загружено из HAR-резерва: {len(fallback)} событий")
+                    return fallback
+            break
 
+        page_events, total_pages = parse_events_culture_page(html)
         for ev in page_events:
             if ev["external_id"] not in seen_ids:
                 seen_ids.add(ev["external_id"])
@@ -829,7 +871,7 @@ def main():
 
     # 1. Stand Up клуб
     try:
-        standup_html = get_source_html(STANDUP_URL, "сайт Stand Up клуба")
+        standup_html = get_source_html_with_retry(STANDUP_URL, "сайт Stand Up клуба", retries=2)
         for ev in parse_events_standup(standup_html):
             if ev["external_id"] not in seen_batch_ids:
                 seen_batch_ids.add(ev["external_id"])
@@ -839,7 +881,7 @@ def main():
 
     # 2. Qtickets Ульяновск
     try:
-        qtickets_html = get_source_html(QTICKETS_URL, "сайт Qtickets Ульяновск")
+        qtickets_html = get_source_html_with_retry(QTICKETS_URL, "сайт Qtickets Ульяновск", retries=2)
         for ev in parse_events_qtickets(qtickets_html):
             if ev["external_id"] not in seen_batch_ids:
                 seen_batch_ids.add(ev["external_id"])
