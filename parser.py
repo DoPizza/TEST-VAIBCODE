@@ -15,12 +15,16 @@ from zoneinfo import ZoneInfo
 STANDUP_URL = "https://standupclubulsk.ru/"
 QTICKETS_URL = "https://ulyanovsk.qtickets.events/"
 CULTURE_URL = "https://www.culture.ru/afisha/ulyanovskaya-oblast"
+TIMEPAD_API_URL = "https://api.timepad.ru/v1/events.json"
 
-# Локальный HAR-резерв на случай блокировки / сброса соединения с Культурой.РФ
+# Включить/выключить TimePad Ульяновск
+ENABLE_TIMEPAD = True
+
+# Локальный HAR-резерв на случай, если culture.ru недоступен с сервера
 HAR_FALLBACK_PATH = "www.culture.ru_Archive [26-12-15 21-45-19].har"
 
-# Сколько страниц Культуры.РФ забирать за один прогон (на странице по 20 событий)
-CULTURE_MAX_PAGES = 5
+# Сколько страниц Культуры.РФ пробовать, если первый запрос прошёл
+CULTURE_MAX_PAGES = 3
 
 BACKEND_URL = "https://astonishing-pastelito-e6e568.netlify.app"
 SUPABASE_URL = "https://tgyqyrullvofkezmqrkj.supabase.co"
@@ -64,7 +68,6 @@ RU_MONTHS = {
     "декабря": 12, "декабрь": 12,
 }
 
-# Маппинг жанров/тегов и ключевых слов в единые категории бекенда
 CATEGORY_RULES = [
     ("стендап", ["стендап", "standup", "stand-up", "stand up", "открытый микрофон", "комик"]),
     ("концерт", ["концерт", "фестиваль", "музык", "рок", "джаз", "филармон", "оркестр", "квартет", "песн"]),
@@ -81,9 +84,6 @@ CATEGORY_RULES = [
 
 
 def detect_category(title="", raw_genres=None, default="Мероприятие"):
-    """
-    Приводит жанры/теги источника или заголовок к категориям бекенда.
-    """
     haystack_parts = []
     if raw_genres:
         haystack_parts.extend([str(g).lower() for g in raw_genres if g])
@@ -135,7 +135,7 @@ def get_access_token():
 # ПОЛУЧЕНИЕ САЙТА
 # ============================================================
 
-def get_source_html(url, label="сайт"):
+def get_source_html(url, label="сайт", timeout=25):
     print(f"\nПолучаем {label}: {url}")
     response = requests.get(
         url,
@@ -150,24 +150,11 @@ def get_source_html(url, label="сайт"):
             "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
             "Connection": "keep-alive",
         },
-        timeout=30
+        timeout=timeout
     )
     response.raise_for_status()
     print("Страница успешно получена.")
     return response.text
-
-
-def get_source_html_with_retry(url, label="сайт", retries=3):
-    last_err = None
-    for attempt in range(1, retries + 1):
-        try:
-            return get_source_html(url, label)
-        except Exception as err:
-            last_err = err
-            print(f"[Retry {attempt}/{retries}] Ошибка {label}: {err}")
-            if attempt < retries:
-                time.sleep(1.5 * attempt)
-    raise last_err
 
 
 # ============================================================
@@ -657,17 +644,13 @@ def parse_events_qtickets(html):
 
 
 # ============================================================
-# ПАРСЕР 3: КУЛЬТУРА.РФ (УЛЬЯНОВСКАЯ ОБЛАСТЬ)
+# ПАРСЕР 3: КУЛЬТУРА.РФ (БЫСТРЫЙ ЗАПРОС + FALLBACK НА HAR)
 # ============================================================
 
 def parse_events_culture_page(html):
-    """
-    Извлекает события из JSON внутри <script id="__NEXT_DATA__"> страницы Культура.РФ.
-    """
     soup = BeautifulSoup(html, "html.parser")
     next_script = soup.find("script", id="__NEXT_DATA__")
     if not next_script or not next_script.string:
-        print("[Culture.ru] Не найден блок __NEXT_DATA__")
         return [], 1
 
     data = json.loads(next_script.string)
@@ -750,8 +733,18 @@ def parse_events_culture_page(html):
     return parsed, total_pages
 
 
-def load_culture_from_har(har_path=HAR_FALLBACK_PATH):
-    if not os.path.exists(har_path):
+def find_har_file(preferred_path=HAR_FALLBACK_PATH):
+    if preferred_path and os.path.exists(preferred_path):
+        return preferred_path
+    for name in os.listdir("."):
+        if name.endswith(".har") and "culture" in name.lower():
+            return name
+    return None
+
+
+def load_culture_from_har():
+    har_path = find_har_file()
+    if not har_path:
         return []
     with open(har_path, "r", encoding="utf-8") as f:
         har = json.load(f)
@@ -768,6 +761,8 @@ def load_culture_from_har(har_path=HAR_FALLBACK_PATH):
                 if ev["external_id"] not in seen_ids:
                     seen_ids.add(ev["external_id"])
                     events.append(ev)
+    if events:
+        print(f"[Culture.ru] Загружено из HAR-резерва ({har_path}): {len(events)} событий")
     return events
 
 
@@ -778,14 +773,11 @@ def fetch_events_culture(max_pages=CULTURE_MAX_PAGES):
     for page in range(1, max_pages + 1):
         url = CULTURE_URL if page == 1 else f"{CULTURE_URL}?page={page}"
         try:
-            html = get_source_html_with_retry(url, f"Культура.РФ (стр. {page})", retries=2)
+            html = get_source_html(url, f"Культура.РФ (стр. {page})", timeout=(4, 8))
         except Exception as err:
-            print(f"[Culture.ru] Не удалось загрузить стр. {page}: {err}")
+            print(f"[Culture.ru] Недоступно с текущего IP ({err})")
             if page == 1:
-                fallback = load_culture_from_har()
-                if fallback:
-                    print(f"[Culture.ru] Загружено из HAR-резерва: {len(fallback)} событий")
-                    return fallback
+                return load_culture_from_har()
             break
 
         page_events, total_pages = parse_events_culture_page(html)
@@ -800,6 +792,78 @@ def fetch_events_culture(max_pages=CULTURE_MAX_PAGES):
         time.sleep(0.5)
 
     return all_culture
+
+
+# ============================================================
+# ПАРСЕР 4: TIMEPAD УЛЬЯНОВСК
+# ============================================================
+
+def fetch_events_timepad(limit=30):
+    print("\nПолучаем события TimePad (Ульяновск)...")
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    resp = requests.get(
+        TIMEPAD_API_URL,
+        params={
+            "city": "Ульяновск",
+            "starts_at_min": now_iso,
+            "limit": limit,
+            "sort": "+starts_at",
+            "fields": "id,name,starts_at,ends_at,url,poster_image,location,category,ad_status",
+        },
+        headers={"User-Agent": "Mozilla/5.0"},
+        timeout=15,
+    )
+    resp.raise_for_status()
+    items = resp.json().get("values", [])
+
+    events = []
+    seen_ids = set()
+    for item in items:
+        try:
+            tp_id = item.get("id")
+            title = clean_text(item.get("name"))
+            start_date = normalize_iso_string(item.get("starts_at"))
+            end_date = normalize_iso_string(item.get("ends_at"))
+            poster = (item.get("poster_image") or {}).get("default_url")
+            url = item.get("url")
+            if not tp_id or not title or not start_date or not poster:
+                continue
+
+            ext_id = f"timepad-{tp_id}"
+            if ext_id in seen_ids:
+                continue
+            seen_ids.add(ext_id)
+
+            loc = item.get("location") or {}
+            address = clean_text(loc.get("address")) or "Ульяновск"
+            cat_name = ((item.get("category") or {}).get("name")) or ""
+            category = detect_category(title=title, raw_genres=[cat_name], default="Мероприятие")
+
+            events.append({
+                "title": title,
+                "description": f"Событие на TimePad ({cat_name or 'Ульяновск'})",
+                "status": "approved",
+                "start_date": start_date,
+                "end_date": end_date,
+                "price": None,
+                "image_url": poster,
+                "source_url": "https://ulyanovsk.timepad.ru/",
+                "source": "timepad",
+                "broadcaster": "TimePad Ульяновск",
+                "broadcaster_url": url,
+                "age": None,
+                "type": category,
+                "address": address,
+                "external_id": ext_id,
+                "warning": "Проверьте источник! Мероприятие может быть отменено",
+                "source2": "timepad_ulyanovsk",
+                "source2_url": "https://ulyanovsk.timepad.ru/",
+            })
+        except Exception as err:
+            print(f"Ошибка обработки TimePad: {err}")
+
+    print(f"[TimePad] Валидных событий: {len(events)}")
+    return events
 
 
 # ============================================================
@@ -863,7 +927,7 @@ def add_event(event, access_token):
 
 def main():
     print("=" * 60)
-    print("ПАРСЕР МЕРОПРИЯТИЙ (STAND UP + QTICKETS + КУЛЬТУРА.РФ)")
+    print("ПАРСЕР МЕРОПРИЯТИЙ (STAND UP + QTICKETS + КУЛЬТУРА.РФ + TIMEPAD)")
     print("=" * 60)
 
     all_events = []
@@ -871,7 +935,7 @@ def main():
 
     # 1. Stand Up клуб
     try:
-        standup_html = get_source_html_with_retry(STANDUP_URL, "сайт Stand Up клуба", retries=2)
+        standup_html = get_source_html(STANDUP_URL, "сайт Stand Up клуба")
         for ev in parse_events_standup(standup_html):
             if ev["external_id"] not in seen_batch_ids:
                 seen_batch_ids.add(ev["external_id"])
@@ -881,7 +945,7 @@ def main():
 
     # 2. Qtickets Ульяновск
     try:
-        qtickets_html = get_source_html_with_retry(QTICKETS_URL, "сайт Qtickets Ульяновск", retries=2)
+        qtickets_html = get_source_html(QTICKETS_URL, "сайт Qtickets Ульяновск")
         for ev in parse_events_qtickets(qtickets_html):
             if ev["external_id"] not in seen_batch_ids:
                 seen_batch_ids.add(ev["external_id"])
@@ -889,7 +953,7 @@ def main():
     except Exception as error:
         print(f"\nОшибка получения/парсинга Qtickets: {error}")
 
-    # 3. Культура.РФ Ульяновская область
+    # 3. Культура.РФ (с быстрым таймаутом и fallback на HAR)
     try:
         for ev in fetch_events_culture(max_pages=CULTURE_MAX_PAGES):
             if ev["external_id"] not in seen_batch_ids:
@@ -897,6 +961,16 @@ def main():
                 all_events.append(ev)
     except Exception as error:
         print(f"\nОшибка получения/парсинга Культура.РФ: {error}")
+
+    # 4. TimePad Ульяновск
+    if ENABLE_TIMEPAD:
+        try:
+            for ev in fetch_events_timepad():
+                if ev["external_id"] not in seen_batch_ids:
+                    seen_batch_ids.add(ev["external_id"])
+                    all_events.append(ev)
+        except Exception as error:
+            print(f"\nОшибка получения/парсинга TimePad: {error}")
 
     print(f"\nВсего распознано валидных мероприятий: {len(all_events)}")
     for event in all_events:
@@ -908,7 +982,7 @@ def main():
             f"external_id={event.get('external_id')}"
         )
 
-    # 4. Авторизация и сверка с уже существующими в БД
+    # 5. Авторизация и сверка с уже существующими в БД
     access_token = get_access_token()
     existing_events = get_existing_events(access_token)
     existing_external_ids = get_existing_external_ids(existing_events)
@@ -926,7 +1000,7 @@ def main():
             )
             new_events.append(event)
 
-    # 5. Добавление только новых мероприятий
+    # 6. Добавление только новых мероприятий
     print(f"\nНовых мероприятий к добавлению: {len(new_events)}")
     if not new_events:
         print("\nНовых мероприятий нет.")
