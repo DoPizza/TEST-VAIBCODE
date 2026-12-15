@@ -1,5 +1,7 @@
 import os
 import re
+import json
+import time
 import requests
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone
@@ -13,6 +15,9 @@ from zoneinfo import ZoneInfo
 STANDUP_URL = "https://standupclubulsk.ru/"
 QTICKETS_URL = "https://ulyanovsk.qtickets.events/"
 CULTURE_URL = "https://www.culture.ru/afisha/ulyanovskaya-oblast"
+
+# Сколько страниц Культуры.РФ забирать за один прогон (на странице по 20 событий)
+CULTURE_MAX_PAGES = 5
 
 BACKEND_URL = "https://astonishing-pastelito-e6e568.netlify.app"
 SUPABASE_URL = "https://tgyqyrullvofkezmqrkj.supabase.co"
@@ -36,10 +41,9 @@ ADD_EVENT_URL = f"{BACKEND_URL}/api/events"
 
 
 # ============================================================
-# ВРЕМЕННАЯ ЗОНА
+# ВРЕМЕННАЯ ЗОНА И СЛОВАРИ
 # ============================================================
 
-# Ульяновск = UTC+4.
 EVENT_TIMEZONE = ZoneInfo("Europe/Ulyanovsk")
 
 RU_MONTHS = {
@@ -56,6 +60,38 @@ RU_MONTHS = {
     "ноября": 11, "ноябрь": 11,
     "декабря": 12, "декабрь": 12,
 }
+
+# Маппинг жанров/тегов и ключевых слов в единые категории бекенда
+CATEGORY_RULES = [
+    ("стендап", ["стендап", "standup", "stand-up", "stand up", "открытый микрофон", "комик"]),
+    ("концерт", ["концерт", "фестиваль", "музык", "рок", "джаз", "филармон", "оркестр", "квартет", "песн"]),
+    ("спектакль", ["спектакль", "театр", "драм", "комед", "мюзикл", "балет", "опера", "кукол", "постановк"]),
+    ("выставка", ["выставк", "экспозиц", "музей", "галере", "картин", "вернисаж"]),
+    ("экскурсия", ["экскурс", "прогулк", "квест", "маршрут"]),
+    ("кино", ["кино", "показ фильма", "фильм", "мультфильм", "кинопоказ"]),
+    ("мастер-класс", ["мастер-класс", "мастер класс", "воркшоп", "практикум"]),
+    ("лекция", ["лекц", "встреча", "дискусс", "семинар", "форум", "конференц"]),
+    ("спорт", ["спорт", "матч", "турнир", "забег", "чемпионат", "хоккей", "футбол", "волейбол"]),
+    ("вечеринка", ["вечеринк", "ночь", "дискотек", "dj", "клуб", "рейв", "тусовк"]),
+    ("детям", ["детям", "для детей", "сказк", "ёлка", "елка", "утренник", "малыш"]),
+]
+
+
+def detect_category(title="", raw_genres=None, default="Мероприятие"):
+    """
+    Приводит жанры/теги источника или заголовок к категориям бекенда.
+    """
+    haystack_parts = []
+    if raw_genres:
+        haystack_parts.extend([str(g).lower() for g in raw_genres if g])
+    if title:
+        haystack_parts.append(title.lower())
+    haystack = " ".join(haystack_parts)
+
+    for category, keywords in CATEGORY_RULES:
+        if any(kw in haystack for kw in keywords):
+            return category
+    return default
 
 
 # ============================================================
@@ -106,7 +142,8 @@ def get_source_html(url, label="сайт"):
                 "AppleWebKit/537.36 "
                 "(KHTML, like Gecko) "
                 "Chrome/138.0 Safari/537.36"
-            )
+            ),
+            "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
         },
         timeout=30
     )
@@ -116,7 +153,7 @@ def get_source_html(url, label="сайт"):
 
 
 # ============================================================
-# ОЧИСТКА ТЕКСТА И ЦЕНЫ
+# ОЧИСТКА ТЕКСТА, ЦЕНЫ И ДАТ
 # ============================================================
 
 def clean_text(text):
@@ -128,9 +165,15 @@ def clean_text(text):
 
 
 def normalize_price(text):
+    if text is None:
+        return None
+    if isinstance(text, (int, float)):
+        return int(text)
+    text = clean_text(str(text))
     if not text:
         return None
-    text = clean_text(text)
+    if "бесплатно" in text.lower():
+        return 0
     match = re.search(r"(\d+(?:[.,]\d+)?)", text)
     if not match:
         return None
@@ -145,6 +188,18 @@ def to_utc_iso(local_dt):
     local_dt = local_dt.replace(tzinfo=EVENT_TIMEZONE)
     utc_dt = local_dt.astimezone(timezone.utc)
     return utc_dt.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+
+def normalize_iso_string(iso_str):
+    if not iso_str:
+        return None
+    try:
+        dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=EVENT_TIMEZONE)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    except ValueError:
+        return None
 
 
 # ============================================================
@@ -178,11 +233,9 @@ def extract_image_from_container(container, base_url):
             or img.get("src")
         )
         norm = normalize_image_url(raw_src, base_url)
-        # Отсекаем логотип/иконки, если вдруг попались
         if norm and "logo" not in norm.lower() and "favicon" not in norm.lower():
             return norm
 
-    # Если картинка задана через style="background-image: url(...)"
     for el in [container, *container.find_all(style=True)]:
         style = el.get("style", "")
         m = re.search(r"background-image\s*:\s*url\(['\"]?([^'\")]+)['\"]?\)", style, re.I)
@@ -214,7 +267,8 @@ def convert_date_standup(date_text, time_text):
     month = int(match.group(2))
     hour = int(time_match.group(1))
     minute = int(time_match.group(2))
-    year = datetime.now(EVENT_TIMEZONE).year
+    now_local = datetime.now(EVENT_TIMEZONE)
+    year = now_local.year + 1 if month < now_local.month else now_local.year
 
     try:
         return to_utc_iso(datetime(year, month, day, hour, minute))
@@ -227,20 +281,6 @@ def make_external_id_standup(url):
         return None
     match = re.search(r"(ticketsteam-\d+@\d+)", url)
     return match.group(1) if match else None
-
-
-def get_block_texts_standup(block):
-    elements = block.select(".tn-elem")
-    if not elements:
-        text = clean_text(block.get_text(" ", strip=True))
-        return [text] if text else []
-
-    texts = []
-    for element in elements:
-        text = clean_text(element.get_text(" ", strip=True))
-        if text:
-            texts.append(text)
-    return texts
 
 
 def find_date_standup(texts):
@@ -317,9 +357,6 @@ def find_event_blocks_standup(soup):
             groups[external_id]["image_url"] = image_url
 
     print(f"\n[StandUp] Уникальных мероприятий: {len(groups)}")
-    for external_id, event in groups.items():
-        print(f"ИЗОБРАЖЕНИЕ: {external_id} | {event['image_url'] or 'НЕ НАЙДЕНО'}")
-
     return list(groups.values())
 
 
@@ -366,23 +403,16 @@ def parse_event_standup(event_group):
 def parse_events_standup(html):
     soup = BeautifulSoup(html, "html.parser")
     blocks = find_event_blocks_standup(soup)
-    print(f"\n[StandUp] Блоков мероприятий найдено: {len(blocks)}")
-
     events = []
     seen_ids = set()
     for block in blocks:
         try:
             event = parse_event_standup(block)
-            if not event:
-                print("Пропущено мероприятие StandUp: не удалось определить название/дату/картинку.")
-                continue
-            ext_id = event["external_id"]
-            if ext_id not in seen_ids:
-                seen_ids.add(ext_id)
+            if event and event["external_id"] not in seen_ids:
+                seen_ids.add(event["external_id"])
                 events.append(event)
         except Exception as error:
             print(f"Ошибка обработки StandUp: {error}")
-
     return events
 
 
@@ -392,7 +422,6 @@ def parse_events_standup(html):
 
 def make_external_id_qtickets(url, title=""):
     if url:
-        # Ищем ID события в URL (например /event/12345 или /12345)
         m = re.search(r"/(?:event|events)/(\d+)", url)
         if m:
             return f"qtickets-{m.group(1)}"
@@ -410,15 +439,10 @@ def make_external_id_qtickets(url, title=""):
 
 
 def parse_qtickets_datetime(text):
-    """
-    Пробует извлечь дату и время из текста карточки/атрибутов.
-    Если время не указано, по умолчанию ставит 19:00 по Ульяновску.
-    """
     if not text:
         return None
     text = clean_text(text)
 
-    # 1. Формат YYYY-MM-DD HH:MM
     m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2}))?", text)
     if m_iso:
         y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
@@ -429,7 +453,6 @@ def parse_qtickets_datetime(text):
         except ValueError:
             pass
 
-    # 2. Формат DD.MM.YYYY или DD.MM [HH:MM]
     m_num = re.search(r"\b(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?\b", text)
     if m_num:
         d, mo = int(m_num.group(1)), int(m_num.group(2))
@@ -439,7 +462,6 @@ def parse_qtickets_datetime(text):
             if y < 100:
                 y += 2000
         else:
-            # Если месяц меньше текущего (например январь в декабре), берём следующий год
             y = now_local.year + 1 if mo < now_local.month else now_local.year
 
         m_t = re.search(r"\b(\d{1,2}):(\d{2})\b", text)
@@ -450,11 +472,7 @@ def parse_qtickets_datetime(text):
         except ValueError:
             pass
 
-    # 3. Формат «12 декабря [2026] [19:00]»
-    m_ru = re.search(
-        r"\b(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?\b",
-        text.lower()
-    )
+    m_ru = re.search(r"\b(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?\b", text.lower())
     if m_ru and m_ru.group(2) in RU_MONTHS:
         d = int(m_ru.group(1))
         mo = RU_MONTHS[m_ru.group(2)]
@@ -474,20 +492,10 @@ def parse_qtickets_datetime(text):
 
 
 def find_event_candidates_qtickets(soup):
-    """
-    Ищет карточки или ссылки на мероприятия на странице города Qtickets,
-    отсекая ссылки на другие города (например moscow.qtickets.events) и служебные ссылки.
-    """
     candidates = []
     seen_keys = set()
 
-    card_selectors = [
-        "[class*='event']",
-        "[class*='card']",
-        "[class*='afisha']",
-        ".item",
-        "article",
-    ]
+    card_selectors = ["[class*='event']", "[class*='card']", "[class*='afisha']", ".item", "article"]
     cards = []
     for sel in card_selectors:
         for el in soup.select(sel):
@@ -584,9 +592,10 @@ def parse_event_qtickets(container, raw_href):
                 break
 
     external_id = make_external_id_qtickets(ticket_url, title or "")
-
     if not external_id or not title or not start_date or not image_url:
         return None
+
+    category = detect_category(title=title, raw_genres=texts, default="Мероприятие")
 
     return {
         "title": title,
@@ -601,7 +610,7 @@ def parse_event_qtickets(container, raw_href):
         "broadcaster": "Qtickets Афиша",
         "broadcaster_url": ticket_url,
         "age": None,
-        "type": "Мероприятие",
+        "type": category,
         "address": "Ульяновск",
         "external_id": external_id,
         "warning": "Проверьте источник! Мероприятие может быть отменено",
@@ -620,11 +629,8 @@ def parse_events_qtickets(html):
     for container, href in candidates:
         try:
             event = parse_event_qtickets(container, href)
-            if not event:
-                continue
-            ext_id = event["external_id"]
-            if ext_id not in seen_ids:
-                seen_ids.add(ext_id)
+            if event and event["external_id"] not in seen_ids:
+                seen_ids.add(event["external_id"])
                 events.append(event)
         except Exception as error:
             print(f"Ошибка обработки Qtickets: {error}")
@@ -636,234 +642,122 @@ def parse_events_qtickets(html):
 # ПАРСЕР 3: КУЛЬТУРА.РФ (УЛЬЯНОВСКАЯ ОБЛАСТЬ)
 # ============================================================
 
-def make_external_id_culture(url, title=""):
-    if url:
-        m = re.search(r"/events?/(\d+)", url)
-        if m:
-            return f"culture-{m.group(1)}"
-        m_tail = re.search(r"-(\d{4,})(?:[/?#]|$)", url)
-        if m_tail:
-            return f"culture-{m_tail.group(1)}"
-        slug = re.sub(r"^https?://(?:www\.)?culture\.ru", "", url).strip("/")
-        if slug:
-            safe_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", slug).strip("-")
-            if safe_slug:
-                return f"culture-{safe_slug[:60]}"
-
-    if title:
-        slug = re.sub(r"[^a-zа-яё0-9]+", "-", title.lower()).strip("-")
-        return f"culture-{slug[:60]}"
-    return None
-
-
-def parse_culture_datetime(text):
+def parse_events_culture_page(html):
     """
-    Извлекает дату и время из текста карточки «Культура.РФ».
-    Если время не указано — подставляет 18:00 по Ульяновску.
+    Извлекает события из JSON внутри <script id="__NEXT_DATA__"> страницы Культура.РФ.
     """
-    if not text:
-        return None
-    text = clean_text(text)
-
-    # ISO формат
-    m_iso = re.search(r"\b(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{1,2}):(\d{2}))?", text)
-    if m_iso:
-        y, mo, d = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
-        h = int(m_iso.group(4)) if m_iso.group(4) else 18
-        mi = int(m_iso.group(5)) if m_iso.group(5) else 0
-        try:
-            return to_utc_iso(datetime(y, mo, d, h, mi))
-        except ValueError:
-            pass
-
-    now_local = datetime.now(EVENT_TIMEZONE)
-
-    # Формат «18 декабря [2026]»
-    m_ru = re.search(r"\b(\d{1,2})\s+([а-яё]+)(?:\s+(\d{4}))?\b", text.lower())
-    if m_ru and m_ru.group(2) in RU_MONTHS:
-        d = int(m_ru.group(1))
-        mo = RU_MONTHS[m_ru.group(2)]
-        y = int(m_ru.group(3)) if m_ru.group(3) else (
-            now_local.year + 1 if mo < now_local.month else now_local.year
-        )
-        m_t = re.search(r"\b(\d{1,2}):(\d{2})\b", text)
-        h = int(m_t.group(1)) if m_t else 18
-        mi = int(m_t.group(2)) if m_t else 0
-        try:
-            return to_utc_iso(datetime(y, mo, d, h, mi))
-        except ValueError:
-            pass
-
-    # Формат DD.MM[.YYYY]
-    m_num = re.search(r"\b(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2,4}))?\b", text)
-    if m_num:
-        d, mo = int(m_num.group(1)), int(m_num.group(2))
-        if m_num.group(3):
-            y = int(m_num.group(3))
-            if y < 100:
-                y += 2000
-        else:
-            y = now_local.year + 1 if mo < now_local.month else now_local.year
-        m_t = re.search(r"\b(\d{1,2}):(\d{2})\b", text)
-        h = int(m_t.group(1)) if m_t else 18
-        mi = int(m_t.group(2)) if m_t else 0
-        try:
-            return to_utc_iso(datetime(y, mo, d, h, mi))
-        except ValueError:
-            pass
-
-    return None
-
-
-def parse_age_culture(text):
-    if not text:
-        return None
-    m = re.search(r"\b(0|6|12|16|18)\+", text)
-    return int(m.group(1)) if m else None
-
-
-def find_event_candidates_culture(soup):
-    """
-    Собирает карточки и ссылки на мероприятия с афиши «Культура.РФ»,
-    исключая разделы навигации, подборок и футера.
-    """
-    candidates = []
-    seen = set()
-
-    skip_paths = (
-        "/afisha",
-        "/institutions",
-        "/objects",
-        "/movies",
-        "/books",
-        "/podcasts",
-        "/persons",
-        "/collections",
-        "/news",
-        "/articles",
-    )
-
-    for link in soup.find_all("a", href=True):
-        href = link["href"].strip()
-        if not href or href.startswith("#") or href.startswith("javascript:"):
-            continue
-
-        full_url = href if href.startswith("http") else ("https://www.culture.ru" + ("/" + href.lstrip("/")))
-        if "culture.ru" not in full_url:
-            continue
-
-        path = re.sub(r"^https?://(?:www\.)?culture\.ru", "", full_url).split("?")[0]
-        if not path or path == "/":
-            continue
-        if any(path.rstrip("/") == p for p in skip_paths):
-            continue
-        if "/events/" not in path and not re.search(r"-\d{4,}$", path):
-            continue
-
-        container = link
-        for _ in range(3):
-            parent = container.parent
-            if not parent or parent.name in ("body", "main", "html"):
-                break
-            if parent.find("img") or parent.name in ("article", "li", "div"):
-                container = parent
-            if len(parent.find_all("a", href=True)) > 4:
-                break
-
-        key = (full_url, (clean_text(container.get_text(" ", strip=True)) or "")[:100])
-        if key not in seen:
-            seen.add(key)
-            candidates.append((container, full_url))
-
-    return candidates
-
-
-def parse_event_culture(container, event_url):
-    image_url = extract_image_from_container(container, "https://www.culture.ru")
-    if not image_url and container.parent:
-        image_url = extract_image_from_container(container.parent, "https://www.culture.ru")
-
-    full_text = clean_text(container.get_text(" ", strip=True)) or ""
-    start_date = parse_culture_datetime(full_text)
-
-    price = None
-    if re.search(r"\bбесплатно\b", full_text.lower()):
-        price = 0
-    else:
-        m_price = re.search(r"(?:от\s*)?(\d[\d\s]{0,6})\s*(?:₽|руб)", full_text.lower())
-        if m_price:
-            price = normalize_price(m_price.group(1))
-
-    age = parse_age_culture(full_text)
-
-    title = None
-    heading = container.find(["h1", "h2", "h3", "h4"])
-    if heading:
-        h_text = clean_text(heading.get_text(" ", strip=True))
-        if h_text and len(h_text) >= 3:
-            title = h_text
-
-    if not title:
-        for a in container.find_all("a", href=True):
-            if a.get("href") and event_url.endswith(a["href"].lstrip("/")):
-                t = clean_text(a.get_text(" ", strip=True))
-                if t and len(t) >= 3 and not re.fullmatch(r"\d{1,2}\s+[а-яё]+", t.lower()):
-                    title = t
-                    break
-
-    if not title:
-        return None
-
-    external_id = make_external_id_culture(event_url, title)
-    if not external_id or not start_date or not image_url:
-        return None
-
-    address = "Ульяновская область"
-    if "ульяновск" in full_text.lower():
-        address = "Ульяновск"
-
-    return {
-        "title": title,
-        "description": "Мероприятие с портала «Культура.РФ»",
-        "status": "approved",
-        "start_date": start_date,
-        "end_date": None,
-        "price": price,
-        "image_url": image_url,
-        "source_url": CULTURE_URL,
-        "source": "culture",
-        "broadcaster": "Культура.РФ",
-        "broadcaster_url": event_url,
-        "age": age,
-        "type": "Мероприятие",
-        "address": address,
-        "external_id": external_id,
-        "warning": "Проверьте источник! Мероприятие может быть отменено",
-        "source2": "culture_ulyanovskaya_oblast",
-        "source2_url": CULTURE_URL,
-    }
-
-
-def parse_events_culture(html):
     soup = BeautifulSoup(html, "html.parser")
-    candidates = find_event_candidates_culture(soup)
-    print(f"\n[Culture.ru] Кандидатов найдено: {len(candidates)}")
+    next_script = soup.find("script", id="__NEXT_DATA__")
+    if not next_script or not next_script.string:
+        print("[Culture.ru] Не найден блок __NEXT_DATA__")
+        return [], 1
 
-    events = []
-    seen_ids = set()
-    for container, event_url in candidates:
+    data = json.loads(next_script.string)
+    events_block = data.get("props", {}).get("pageProps", {}).get("events", {})
+    items = events_block.get("items", [])
+    total_pages = events_block.get("pagination", {}).get("total", 1)
+
+    parsed = []
+    for item in items:
         try:
-            event = parse_event_culture(container, event_url)
-            if not event:
+            event_id = item.get("_id")
+            slug = item.get("name", "")
+            title = clean_text(item.get("title"))
+            if not event_id or not title:
                 continue
-            ext_id = event["external_id"]
-            if ext_id not in seen_ids:
-                seen_ids.add(ext_id)
-                events.append(event)
-        except Exception as error:
-            print(f"Ошибка обработки Culture.ru: {error}")
 
-    return events
+            # Дата начала и окончания
+            card_schedule = item.get("cardSchedule") or {}
+            start_date = normalize_iso_string(card_schedule.get("primaryDate"))
+            end_date = normalize_iso_string(item.get("seanceEndDate"))
+            if not start_date:
+                continue
+
+            # Картинка CDN
+            thumb = item.get("thumbnailFile") or {}
+            public_id = thumb.get("publicId")
+            image_url = f"https://cdn.culture.ru/images/{public_id}" if public_id else None
+            if not image_url:
+                continue
+
+            # Цена
+            price_obj = item.get("price") or {}
+            price = normalize_price(price_obj.get("min"))
+
+            # Площадка и адрес
+            place = item.get("selectedLocalePlace") or item.get("nearestSeancePlace") or {}
+            place_title = clean_text(place.get("title") or item.get("topPlaceTitle"))
+            address = clean_text(place.get("address")) or "Ульяновск"
+
+            # Жанры и теги -> категория бекенда
+            genres = [g.get("title") for g in (item.get("genres") or []) if g.get("title")]
+            tags = [t.get("title") for t in (item.get("tags") or []) if t.get("title")]
+            category = detect_category(title=title, raw_genres=genres + tags, default="Мероприятие")
+
+            # Возрастное ограничение
+            age = item.get("ageRestriction")
+            if age is not None:
+                try:
+                    age = int(age)
+                except (ValueError, TypeError):
+                    age = None
+
+            event_url = f"https://www.culture.ru/events/{event_id}/{slug}?location=ulyanovskaya-oblast"
+            description_parts = []
+            if place_title:
+                description_parts.append(f"Место проведения: {place_title}.")
+            if genres:
+                description_parts.append(f"Жанр: {', '.join(genres)}.")
+            if item.get("isPushkinsCard"):
+                description_parts.append("Доступно по Пушкинской карте.")
+            description = " ".join(description_parts) or "Культурное событие из афиши Культура.РФ"
+
+            parsed.append({
+                "title": title,
+                "description": description,
+                "status": "approved",
+                "start_date": start_date,
+                "end_date": end_date,
+                "price": price,
+                "image_url": image_url,
+                "source_url": CULTURE_URL,
+                "source": "cultureru",
+                "broadcaster": place_title or "Культура.РФ",
+                "broadcaster_url": event_url,
+                "age": age,
+                "type": category,
+                "address": address,
+                "external_id": f"cultureru-{event_id}",
+                "warning": "Проверьте источник! Мероприятие может быть отменено",
+                "source2": "culture_ru_ulyanovsk",
+                "source2_url": CULTURE_URL,
+            })
+        except Exception as error:
+            print(f"Ошибка обработки карточки Culture.ru: {error}")
+
+    return parsed, total_pages
+
+
+def fetch_events_culture(max_pages=CULTURE_MAX_PAGES):
+    all_culture = []
+    seen_ids = set()
+
+    for page in range(1, max_pages + 1):
+        url = CULTURE_URL if page == 1 else f"{CULTURE_URL}?page={page}"
+        html = get_source_html(url, f"Культура.РФ (стр. {page})")
+        page_events, total_pages = parse_events_culture_page(html)
+
+        for ev in page_events:
+            if ev["external_id"] not in seen_ids:
+                seen_ids.add(ev["external_id"])
+                all_culture.append(ev)
+
+        print(f"[Culture.ru] Страница {page}/{total_pages}: получено {len(page_events)} событий")
+        if page >= total_pages:
+            break
+        time.sleep(0.5)
+
+    return all_culture
 
 
 # ============================================================
@@ -927,7 +821,7 @@ def add_event(event, access_token):
 
 def main():
     print("=" * 60)
-    print("ПАРСЕР МЕРОПРИЯТИЙ (STAND UP КЛУБ + QTICKETS + КУЛЬТУРА.РФ)")
+    print("ПАРСЕР МЕРОПРИЯТИЙ (STAND UP + QTICKETS + КУЛЬТУРА.РФ)")
     print("=" * 60)
 
     all_events = []
@@ -936,8 +830,7 @@ def main():
     # 1. Stand Up клуб
     try:
         standup_html = get_source_html(STANDUP_URL, "сайт Stand Up клуба")
-        standup_events = parse_events_standup(standup_html)
-        for ev in standup_events:
+        for ev in parse_events_standup(standup_html):
             if ev["external_id"] not in seen_batch_ids:
                 seen_batch_ids.add(ev["external_id"])
                 all_events.append(ev)
@@ -947,19 +840,16 @@ def main():
     # 2. Qtickets Ульяновск
     try:
         qtickets_html = get_source_html(QTICKETS_URL, "сайт Qtickets Ульяновск")
-        qtickets_events = parse_events_qtickets(qtickets_html)
-        for ev in qtickets_events:
+        for ev in parse_events_qtickets(qtickets_html):
             if ev["external_id"] not in seen_batch_ids:
                 seen_batch_ids.add(ev["external_id"])
                 all_events.append(ev)
     except Exception as error:
         print(f"\nОшибка получения/парсинга Qtickets: {error}")
 
-    # 3. Культура.РФ — Ульяновская область
+    # 3. Культура.РФ Ульяновская область
     try:
-        culture_html = get_source_html(CULTURE_URL, "сайт Культура.РФ (Ульяновская область)")
-        culture_events = parse_events_culture(culture_html)
-        for ev in culture_events:
+        for ev in fetch_events_culture(max_pages=CULTURE_MAX_PAGES):
             if ev["external_id"] not in seen_batch_ids:
                 seen_batch_ids.add(ev["external_id"])
                 all_events.append(ev)
@@ -969,11 +859,10 @@ def main():
     print(f"\nВсего распознано валидных мероприятий: {len(all_events)}")
     for event in all_events:
         print(
-            f"- [{event.get('source')}] "
+            f"- [{event.get('source')}] [{event.get('type')}] "
             f"{event.get('start_date')} | "
             f"{event.get('title')} | "
             f"price={event.get('price')} | "
-            f"img={event.get('image_url')} | "
             f"external_id={event.get('external_id')}"
         )
 
@@ -990,9 +879,8 @@ def main():
             print(f"УЖЕ СУЩЕСТВУЕТ: {event['title']} | {external_id}")
         else:
             print(
-                f"НОВОЕ: {event['title']} | "
-                f"{event['start_date']} | "
-                f"external_id={external_id}"
+                f"НОВОЕ: [{event['type']}] {event['title']} | "
+                f"{event['start_date']} | external_id={external_id}"
             )
             new_events.append(event)
 
